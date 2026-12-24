@@ -11,7 +11,7 @@
 | **Hackathon Eligibility** | Explicitly supported | Explicitly supported | Explicitly supported |
 | **Wire Format** | Structured JSON (`setup`, `prompt`, `interrupt`, `dtmf`, `text` tokens w/ `last`) | Raw Base64 8kHz μ-law audio | Multi-channel SDK/framework |
 | **STT / TTS Ownership** | Managed natively by Twilio | Self-built/integrated STT, TTS & transcoding | Delegated via SDK |
-| **Interruption / Reconnect** | Native `interrupt` (`utteranceUntilInterrupt`, `durationUntilInterruptMs`) + `applicationReconnect="true"` (close codes `1001/1006/1011/1012/1013` or 45s ping timeout; 3 attempts waiting `500ms` then `1s` = `1.5s–2.5s` backoff + up to `3s` upgrade timeout/attempt = `~10.5s–11.5s` worst-case; max 5 reconnects/call, 500 events / 10s buffer; `1000` ends call) | Manual VAD, buffer clear & reconnect logic | Framework-managed |
+| **Interruption / Reconnect** | Native `interrupt` (`utteranceUntilInterrupt`, `durationUntilInterruptMs`) + `applicationReconnect="true"` (close codes `1001/1006/1011/1012/1013` or 45s ping timeout; 3 attempts waiting `500ms` then `1s` = `1.5s–2.5s` backoff + up to `3s` upgrade timeout/attempt = estimated `~10.5s–11.5s`, not a guaranteed worst-case bound; max 5 reconnects/call, 500 events / 10s buffer; `1000` ends call) | Manual VAD, buffer clear & reconnect logic | Framework-managed |
 | **Pricing** | `~$0.07/min` CR + Voice mins + LLM tokens | Voice mins + separate STT + TTS + LLM | Voice mins + provider/LLM |
 | **Complexity** | **Low–Medium** (best fit for timeline) | High | Medium |
 

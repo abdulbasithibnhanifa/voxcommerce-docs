@@ -10,7 +10,8 @@
 3. **MongoDB Atlas with Multi-Document ACID Transactions + Transactional Outbox + Composite Tenant Indexes *(Proposed)*:** Guarantees Order + Proposal + Audit + Outbox atomicity on existing Atlas replica set.
 
 ## Decision
-- **Multi-Tenancy:** Single database with mandatory indexed `tenantId: ObjectId` on all tenant-owned collections (`customers`, `orders`, `calls`, `conversations`, `transcript_turns`, `action_proposals`, `action_audit`, `notifications`, `outbox_events`, `job_executions`, `api_keys`). Composite unique indexes (`(tenantId, source, externalOrderId)`, `(tenantId, phoneE164)`).
+- **Multi-Tenancy:** Single database with mandatory indexed `tenantId: ObjectId` on all tenant-owned collections (`customers`, `orders`, `calls`, `conversations`, `transcript_turns`, `action_proposals`, `action_audit`, `notifications`, `outbox_events`, `job_executions`, `api_keys`). Composite unique order index: `(tenantId, source, externalOrderId)`.
+- **Customer Phone Uniqueness & Erasure (Partial Unique Index):** Standard unique `{ tenantId, phoneE164 }` collides (`E11000`) when erasing a second customer in the same tenant if `phoneE164` is set to `"[ERASED]"` or `null`. Use a **partial unique index**: `{ tenantId: 1, phoneE164: 1 }` with `{ unique: true, partialFilterExpression: { erased: false, phoneE164: { $type: "string" } } }` (MongoDB rejects `$ne` in partial filter expressions). On privacy erasure, `$set: { name: "[ERASED]", address: null, optedOut: true, erased: true, erasedAt }` and **`$unset: { phoneE164: "" }`** (idempotent on repeat calls). All active customer lookups MUST include `{ tenantId, erased: false, phoneE164: { $type: "string", $eq: phone } }` for partial-index coverage and tombstone exclusion; pre-dial guards reject `erased: true` or `optedOut: true`. *(Future tests required upon implementation: multi-erasure in one tenant, active duplicate rejection, cross-tenant phone coexistence, erased-lookup/call exclusion, repeat-erasure idempotency, and fresh order with previously erased phone.)*
 - **Identity Model (Option A):** Globally unique `users.email` + `tenant_memberships` unique on `(userId, tenantId)` with per-tenant roles (`OWNER`/`OPERATOR`).
 - **Atomic Action + Audit + Outbox (and Post-Abort Denial Rule):**
   - On **executed (`ALLOW`)**: update `Order` (`$inc: { version: 1 }`), `action_proposals`, `action_audit` (`EXECUTED`), and `outbox_events` (`PENDING`) inside a **single short MongoDB ACID transaction (`< 200ms`)**. External calls never run inside transactions.
@@ -31,6 +32,7 @@
 
 ## Official Evidence
 - MongoDB Atlas Free (M0) replica set supports multi-document ACID transactions with listed limits: https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/ · https://www.mongodb.com/docs/atlas/
+- MongoDB Partial Indexes (`partialFilterExpression` operators, `$ne` disallowed, query coverage rule): https://www.mongodb.com/docs/manual/core/index-partial/
 
 ## Risks & Uncertainties
 - Exact cluster tier (`M0` vs paid) and IP allowlist for Render egress are unverified.
