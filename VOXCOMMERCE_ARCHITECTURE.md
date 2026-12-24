@@ -369,13 +369,22 @@ sequenceDiagram
 | `job_executions` | From verified QStash payload + DB entity lookup (**required `tenantId`**) | Lease + fencing token lock per `idempotencyKey`; **TTL `14–30 days from creation`** (strictly exceeds QStash Free 7d delay + 3d DLQ = 10d!). | `{ idempotencyKey: 1 }` unique; `{ tenantId: 1, status: 1 }`; TTL `expiresAt` |
 
 ### 8.2.1 Customer Partial Unique Index Migration & Rollback (Architecture-Level Requirement)
-*Current state:* No VoxCommerce application code or customer collection exists yet — **no migration has been run**. This controlled sequence applies to any environment that later contains pre-existing `customers` documents missing `erased` or a full unique `{ tenantId: 1, phoneE164: 1 }` index:
+*Current state:* No VoxCommerce application code or customer collection exists yet — **no migration has been run**. This controlled sequence applies to any environment that later contains pre-existing `customers` documents missing `erased` or a legacy full unique `{ tenantId: 1, phoneE164: 1 }` index.
 
-1. **Pre-check & discovery:** Inspect `db.customers.getIndexes()` to record the **actual existing index name and key spec** (do not assume a name) and count documents where `{ erased: { $exists: false } }`.
-2. **Backfill missing `erased`:** Update `{ erased: { $exists: false } }` → `$set: { erased: false }` (preserving all other fields). Verify count of missing `erased` documents is `0`. *(Application schema enforces `erased: Boolean` required, default `false` for new active customers and `true` for erased tombstones.)*
-3. **Detect & resolve active duplicates:** Run aggregation on `{ erased: false, phoneE164: { $type: "string" } }` grouped by `{ tenantId, phoneE164 }` with `count > 1`. Resolve duplicates **before** index creation (index build fails cleanly with `E11000` if duplicates remain).
-4. **Drop old full unique index (controlled window):** Drop the discovered legacy full unique `{ tenantId: 1, phoneE164: 1 }` index *only* during a controlled maintenance/deploy window — or create the new partial unique index under a distinct name first, verify it, then drop the old index to avoid an unindexed gap!
-5. **Create partial unique index:**
+> **Why Same-Key Coexistence Is NOT Assumed (`VERIFIED` MongoDB Rule):** Under [MongoDB `createIndexes`](https://www.mongodb.com/docs/manual/reference/command/createIndexes/), creating a second index with the **same key pattern** (`{ tenantId: 1, phoneE164: 1 }`) under a **different name** or conflicting options triggers **`IndexOptionsConflict` (Error Code 85)**, and index options like `partialFilterExpression` cannot be altered in place via `collMod`. Therefore, **do not assume coexistence under a different name** — use an explicit **controlled maintenance / write-freeze window**.
+
+**Exact Old vs New Index Definitions:**
+- *Legacy (to replace, if present — inspect actual name via `getIndexes()`):* `{ tenantId: 1, phoneE164: 1 }`, `{ unique: true }` *(no `partialFilterExpression`)*.
+- *Target (new):* `{ tenantId: 1, phoneE164: 1 }`, `{ unique: true, partialFilterExpression: { erased: false, phoneE164: { $type: "string" } } }`.
+
+**Controlled Write-Freeze Migration Sequence:**
+1. **Disable privacy erasure first:** Set `PRIVACY_ERASURE_ENABLED=false` (hard gate) so **zero** privacy-erasure operations can run while the old full unique index is active.
+2. **Enable customer write-freeze:** Put customer-mutating paths (order ingestion / customer creation & phone updates) into maintenance mode (`503 Service Unavailable`) so **no unprotected customer write** can occur during the drop→create gap.
+3. **Pre-check & discovery:** Inspect `db.customers.getIndexes()` to record the **actual existing index name and key spec** (do not assume a name) and count `{ erased: { $exists: false } }`.
+4. **Backfill missing `erased`:** Update `{ erased: { $exists: false } }` → `$set: { erased: false }` (preserving all other fields). Verify count of missing `erased` documents is `0`. *(Application schema enforces `erased: Boolean` required: `false` for active customers, `true` for erased tombstones.)*
+5. **Detect & resolve active duplicates:** Aggregate `{ erased: false, phoneE164: { $type: "string" } }` grouped by `{ tenantId, phoneE164 }` with `count > 1`. Resolve all duplicates **before** rebuilding the index.
+6. **Drop old full unique index (under active write-freeze):** Run `db.customers.dropIndex("<discovered_index_name>")`.
+7. **Create new partial unique index (under active write-freeze):**
    ```javascript
    db.customers.createIndex(
      { tenantId: 1, phoneE164: 1 },
@@ -388,11 +397,12 @@ sequenceDiagram
      }
    )
    ```
-6. **Verify index & query plan:** Confirm via `db.customers.getIndexes()` that keys, `unique: true`, and `partialFilterExpression` match exactly. Run `.explain("executionStats")` on `{ tenantId, erased: false, phoneE164: { $type: "string", $eq: phone } }` to prove `IXSCAN` uses the partial index (not `COLLSCAN`).
-7. **Failure handling & rollback:**
-   - *Failure at step 2/3:* Abort migration; existing data and old index remain untouched.
-   - *Failure at step 5 (`E11000` or invalid filter):* Keep old index (if still present) or recreate the recorded old index spec **only if no multiple erased tombstones exist yet**; pause privacy erasure until resolved.
-   - *Rollback note:* Do **not** recreate a full unique index once multiple erased customers exist in the same tenant (it will fail with `E11000` on `null`/missing `phoneE164`); roll forward by fixing the partial index instead.
+8. **Verify index & query plan (before lifting freeze):** Confirm via `db.customers.getIndexes()` that keys, `unique: true`, and `partialFilterExpression` match exactly. Run `.explain("executionStats")` on `{ tenantId, erased: false, phoneE164: { $type: "string", $eq: phone } }` to prove `IXSCAN` uses the partial index (not `COLLSCAN`).
+9. **Lift freeze & enable erasure (in order):** Resume customer writes only after step 8 passes; enable `PRIVACY_ERASURE_ENABLED=true` **only after** the partial unique index is verified active.
+10. **Failure handling & rollback:**
+    - *Failure at steps 3–5:* Abort; keep `PRIVACY_ERASURE_ENABLED=false`; existing data and old index remain intact; lift write-freeze safely.
+    - *Failure at step 7 (`E11000` or invalid filter):* **Keep write-freeze AND `PRIVACY_ERASURE_ENABLED=false` active!** Fix the duplicate/filter and re-run step 7 — or recreate the recorded legacy full unique index **only if zero tenants contain multiple erased tombstones**.
+    - *Rollback rule after erasure starts:* Do **not** recreate a full unique index once multiple erased customers exist in the same tenant (it fails with `E11000` on missing/`null` `phoneE164`); roll forward by fixing the partial index instead.
 
 ### 8.3 Context Propagation in Async Jobs & Webhooks
 - **Background jobs (QStash):** Payload carries `{ tenantId, entityId, jobType, idempotencyKey }`. Handler **always verifies** that the loaded DB record's `tenantId === payload.tenantId` (never blindly trusting job payload alone!).
@@ -622,6 +632,6 @@ All external providers sit behind clean TypeScript adapter interfaces in `apps/a
 - Twilio Voice Pricing: https://www.twilio.com/en-us/voice/pricing
 - Twilio Hackathon Overview & Rules: https://twilio.devpost.com/ · https://twilio.devpost.com/rules
 - Google Gemini API (`@google/genai`, models, streaming, billing/data terms): https://ai.google.dev/gemini-api/docs
-- MongoDB Atlas (M0 replica set, ACID transactions & limits) & Partial Indexes: https://www.mongodb.com/docs/atlas/ · https://www.mongodb.com/docs/manual/core/index-partial/
+- MongoDB Atlas (M0 replica set, ACID transactions & limits), Partial Indexes & `createIndexes` (`IndexOptionsConflict`): https://www.mongodb.com/docs/atlas/ · https://www.mongodb.com/docs/manual/core/index-partial/ · https://www.mongodb.com/docs/manual/reference/command/createIndexes/
 - Upstash QStash (retries, 10-min dedupe, DLQ, 1 MB, 7-day delay, quotas, signature verification): https://upstash.com/docs/qstash
 - Render WebSockets & Graceful Shutdown (`SIGTERM`): https://render.com/docs/websocket · https://render.com/docs/deploys · https://render.com/docs/free
