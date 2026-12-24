@@ -1,0 +1,22 @@
+﻿# Secrets & environment files (never allowed in documentation repo)
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
+
+# Application / build artifacts (must never enter documentation repo)
+node_modules/
+dist/
+build/
+coverage/
+*.log
