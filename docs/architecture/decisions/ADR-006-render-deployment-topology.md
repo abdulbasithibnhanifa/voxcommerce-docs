@@ -1,7 +1,7 @@
 # ADR-006: Render Always-On Deployment & WebSocket Reliability
 
 - **Status:** Proposed (Awaiting Product-Owner Approval)
-- **Date:** 2026-12-24 (Revised v1.1)
+- **Date:** 2026-12-24 (Revised v1.2)
 - **Context:** VoxCommerce requires public HTTPS webhooks, persistent inbound `wss://` WebSockets for Twilio ConversationRelay, reliable graceful shutdown during deploys, and a live hosted dashboard for hackathon judging.
 
 ## Alternatives Considered
@@ -11,9 +11,9 @@
 
 ## Decision
 Deploy `apps/web` as a **Render Static Site** and `apps/api` as an **always-on Render Starter Web Service** with full lifecycle hardening:
-- **Heartbeat & Stale Connections:** Server sends WS `ping` every `25s`; drops unresponsive sockets after `10s` so Twilio `applicationReconnect="true"` can cleanly re-establish if the call is active.
+- **Heartbeat & Stale Connections:** Server sends WS `ping` every `25s`; drops unresponsive sockets after `10s` (faster than Twilio's verified `45s` ping timeout) so Twilio `applicationReconnect="true"` can cleanly re-establish if the call is active.
 - **Active-Call Tracking:** Track live sockets in-memory (`Map<sessionId, ActiveCallHandle>`) backed by MongoDB session state (`turnSeq`, `pendingConfirmation`, incremental `transcript_turns`).
-- **Graceful Shutdown (`SIGTERM`):** Render sends `SIGTERM` with a **30-second default window** (extendable up to **300 seconds** in service settings). On `SIGTERM`: flip `/ready` to `503`, stop Outbox Relay, abort pending LLM turns, flush unsaved transcript turns to MongoDB, close sockets with `1012 Service Restart` so Twilio reconnects active calls to the replacement instance, and exit `0` within the grace window.
+- **Verified Render Zero-Downtime Sequence & `SIGTERM`:** Render boots the **new instance**, waits for `/ready` to pass, switches traffic, waits **60 seconds**, then sends **`SIGTERM`** to the **old instance** with a **30-second default window** (extendable to **300s**). On `SIGTERM`: flip `/ready` to `503`, stop Outbox Relay, abort pending LLM turns, flush unsaved transcript turns (`< 2s`), close sockets with code **`1012 Service Restart`** (officially triggers `applicationReconnect="true"` — *never* `1000` during deploy!), letting Twilio reconnect onto the already-healthy new instance, then exit `0`. *Limitation:* if the new instance is unhealthy during Twilio's reconnect window (3 attempts, waiting `500ms` then `1s` = `1.5s–2.5s` backoff + up to `3s` upgrade timeout/attempt → **`~10.5s–11.5s` worst-case total**; *exact pre-attempt-1 delay unverified*) or a call exceeds 5 total reconnects, Twilio ends the call.
 - **Health Probes:** `GET /health` (event-loop liveness) vs `GET /ready` (MongoDB connected + env valid + not draining).
 - **Resource Sizing & Capacity Validation:** Do **not** invent a fixed concurrent-call ceiling for 512 MB RAM. Validate capacity via a synthetic load test (mocked Gemini delay `600–1200ms` + real Atlas M0) measuring RSS/call, event-loop lag (p95 `< 50ms`), turn latency (p95 `< 2.0s`), Atlas ops/sec (vs `100 ops/s` M0 limit), and zero dropped audits at **5× expected demo burst** for 15 minutes.
 

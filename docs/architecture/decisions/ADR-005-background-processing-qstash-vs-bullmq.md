@@ -1,7 +1,7 @@
 # ADR-005: Background Processing — Upstash QStash vs BullMQ on Redis
 
 - **Status:** Proposed (Awaiting Product-Owner Approval)
-- **Date:** 2026-12-24 (Revised v1.1)
+- **Date:** 2026-12-24 (Revised v1.2)
 - **Context:** VoxCommerce needs delayed outbound call scheduling, retries, customer-requested callbacks, post-call summaries, and notifications. An Upstash Redis instance (`voxcommerce-redis`) exists privately (plan tier unverified).
 
 ## Critical Distinction: Publish Deduplication ≠ Execution Idempotency & REST ≠ TCP/TLS
@@ -21,9 +21,10 @@
 
 ## Decision
 **Propose Upstash QStash** behind **`JobSchedulerAdapter`** for MVP, paired with:
-- **Transactional Outbox (`outbox_events`)** so DB commits never lose scheduled jobs if publishing fails.
-- **Database-backed `job_executions` table** (unique `idempotencyKey`) so duplicate QStash deliveries never trigger duplicate calls, summaries, or notifications.
-- Lightweight ID-only job payloads (`< 1 KB`).
+- **Transactional Outbox (`outbox_events`)** with lease/fencing fields so DB commits never lose scheduled jobs if publishing fails.
+- **Database-backed `job_executions` table** with unique `idempotencyKey`, **`leaseOwner` / `leaseExpiresAt` / `fencingToken`**, and **TTL `14–30 days` from creation** (exceeds QStash Free 7d delay + 3d DLQ = 10d!). This deduplicates **internal database mutations and guards against stale-worker overwrites** — it does **NOT** guarantee exactly-once external HTTP side effects (see below).
+- **Honest Twilio Outbound Semantics (`at-least-once`):** Because Twilio `POST /Calls` has **no `Idempotency-Key`** and `GET /Calls.json` (`client.calls.list()`) supports **no custom correlation filter**, even a single match from `calls.list()` does **not** prove attribution. Persist `calls.status = 'DIALING'` + `dialStartedAt` with a signed `statusCallback` carrying `?callId=<id>&sig=<hmac>`. Only an **authenticated `statusCallback`** auto-correlates `CallSid`; otherwise `calls.list()` attaches diagnostic candidates only and Call → **`UNCERTAIN_DIAL`** / Order → **`NEEDS_REVIEW`** (no blind auto-bind, no blind re-dial!). See authoritative **9-scenario recovery matrix** in `VOXCOMMERCE_ARCHITECTURE.md` §9.3.
+- Lightweight **ID-only, PII-free** job payloads (`< 1 KB`).
 - Callback horizon capped `≤ 7 days` on Free tier (72h default).
 - Permanent failures return `200 OK` after recording terminal failure (`NEEDS_REVIEW`) to prevent wasting retry quota.
 - Keep `voxcommerce-redis` reserved for optional low-volume REST caching / rate-limiting (never idle BullMQ polling) unless owner confirms a Fixed Redis plan.

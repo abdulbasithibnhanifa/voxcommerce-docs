@@ -1,7 +1,7 @@
-# VoxCommerce — Foundational System Architecture (Revision 1.1)
+# VoxCommerce — Foundational System Architecture (Revision 1.2)
 
-> **Document Status:** Proposed — Revised After Architecture Review (Awaiting Human Approval)  
-> **Version:** 1.1.0  
+> **Document Status:** Proposed — v1.2 Consistency Corrections (Awaiting Human Approval)  
+> **Version:** 1.2.0  
 > **Date:** 2026-12-24 (IST)  
 > **Target Event:** Twilio Voice AI Hackathon — Track 1: *The Voice AI Agent* (Deadline: January 25, 2027, 5:00 PM PT / January 26, 2027, 6:30 AM IST)  
 > **Product Direction:** Option C — Independent, Multi-Tenant B2B SaaS AI Voice Commerce Verification & Action Engine  
@@ -11,15 +11,12 @@
 > **Independence Notice:** VoxCommerce is a completely independent product, codebase, architecture, and business system. It has no runtime dependency, shared codebase, shared infrastructure, or integration requirement with any other project or repository. External integrations (e-commerce, WhatsApp, fulfillment webhooks) are optional, independently configurable adapter boundaries.
 
 > [!NOTE]
-> **Key Changes in v1.1 (Architecture Review Corrections):**
-> 1. Added explicit **India & International calling constraints** (international non-Indian caller ID rule, carrier short-call blocks, Voice OTP ban, TRAI consent, Geo Permissions, trial limitations, demo fallback).
-> 2. Upgraded action/audit consistency to **MongoDB multi-document ACID transactions + Transactional Outbox** (`outbox_events`), and replaced imprecise "immutable" claims with a 4-tier audit terminology model.
-> 3. Hardened **ConversationRelay WebSocket security** (`X-Twilio-Signature` URL-matching caveat, short-lived audience-bound `sessionToken`, replay prevention, `applicationReconnect="true"` semantics, termination invalidation).
-> 4. Added full **Gemini generation concurrency & cancellation protocol** (`generationId`, `turnSeq`, `abortSignal`, stale-result rejection, tool cancellation, confirmation invalidation, duplicate proposal dedupe, verified late-2026 Flash model candidates).
-> 5. Strengthened **multi-tenant isolation** with explicit identity model recommendation (**Option A: Global Users + `tenant_memberships`**), per-collection ownership rules, and a 9-resource cross-tenant test matrix.
-> 6. Revalidated **Upstash QStash** exact limits (10-min publish dedupe ≠ execution idempotency, DB-backed `job_executions`, retry billing, 7-day Free delay, 1 MB Free size, 3-day DLQ, quota math).
-> 7. Added **Privacy & AI Data Handling** (Gemini Free vs Paid tier data usage, consent/disclosure, erasure vs audit, no unproven legal compliance claims).
-> 8. Hardened **Render WebSocket deployment reliability** (`SIGTERM` 30s/300s drain, ping/pong heartbeat, active-call tracking, session recovery, load-test-based capacity target instead of invented numbers).
+> **Key Changes in v1.2 (Critical Consistency Corrections):**
+> - Verified **Twilio `applicationReconnect="true"` close code `1012`** (3 retries, `500ms`/`1s` backoff, `3s` upgrade timeout, max 5 reconnects/call, 45s ping timeout; `1000` does NOT reconnect) paired with **Render zero-downtime deploy sequence** (new instance healthy → traffic switch → 60s wait → `SIGTERM` to old instance → 30s/300s drain).
+> - Added **honest at-least-once outbound calling semantics**: Twilio `POST /Calls` does **not** support `Idempotency-Key`; added pre-dial `DIALING` lease/fencing token + post-crash Twilio `calls.list` reconciliation + 9-scenario QStash/Outbox failure matrix.
+> - Fixed **MongoDB aborted-transaction contradiction** in §7.2: denied/invalid/stale/unconfirmed records are NEVER written inside an aborted tx; added explicit **8-outcome transaction & audit matrix**.
+> - Expanded **§10 Privacy & Customer-Data Inventory** across all 12 data stores/surfaces (identifying every post-erasure survivor field) and clarified **Gemini API vs Antigravity model availability** + SDK-version-dependent `abortSignal` caveat in §6.4.
+> - Tightened **§8 Multi-Tenant Isolation** (`tenantId` required on `outbox_events` & `job_executions`, `proposalKey` prefixed with `tenantId`, global `twilioCallSid` ownership re-check).
 
 ---
 
@@ -233,9 +230,27 @@ flowchart TB
    - **Disconnect Cleanup:** Clear heartbeat timers, abort active `AbortController`, release in-memory `activeCalls` entry, flush final `transcript_turns` with idempotent sequence keys, and enqueue post-call summary via Outbox only if not already enqueued (`status` atomic guard).
 
 ### 6.2 Official ConversationRelay `reconnect` & `interrupt` Handling (`VERIFIED`)
-- Enable **`applicationReconnect="true"`** on `<ConversationRelay>`. On transient WS drops (close codes `1001`, `1006`, `1011`, `1012`, `1013`, ping timeout), Twilio keeps the call live, buffers up to **500 inbound events / 10 seconds**, opens a fresh WS, sends `setup` with `connectionType: "reconnect"` + `reconnectAttempts`, and replays buffered events in order ([ConversationRelay Docs](https://www.twilio.com/docs/voice/conversationrelay)).
-- **Session Recovery:** Active conversation state (`turnSeq`, `activeGenerationId`, `pendingConfirmation`, bounded recent transcript) is persisted to MongoDB on every turn commit so a reconnected socket (even on a replacement Render instance!) resumes cleanly without amnesia.
+- Enable **`applicationReconnect="true"`** on `<ConversationRelay>` ([ConversationRelay Docs](https://www.twilio.com/docs/voice/conversationrelay)).
+  - **Qualifying triggers:** WebSocket close codes **`1001`, `1006`, `1011`, `1012` (Service Restart), `1013`**, OR failing to answer pings for **45 seconds**.
+  - **Non-reconnecting codes:** Close code **`1000` (Normal Closure)** or any unlisted code **ends the call** (use `1000` only for intentional call completion!).
+  - **Retry limits & buffer:** Up to **3 connection attempts per drop**, waiting **500 ms** and then **1 s** between attempts (**`1.5 s`–`2.5 s` total backoff**, depending on whether Twilio waits before attempt 1 — *exact pre-attempt-1 behavior unverified in docs*), allowing **`3 s` upgrade timeout per attempt** (up to `3 × 3 s = 9 s`), yielding a **worst-case total window of `~10.5 s`–`11.5 s` per drop** (typical healthy reconnect `< 1 s`). **Maximum 5 reconnects overall per call**, buffering up to **500 inbound events / 10 seconds** and replaying them in order.
+  - **Immediate abort:** HTTP `4xx` response (except `408` and `429`) or invalid TLS certificate aborts reconnection immediately.
+- **Session Recovery:** Active conversation state (`turnSeq`, `activeGenerationId`, `pendingConfirmation`, bounded recent transcript) is persisted to MongoDB on every turn commit so a reconnected socket (on the replacement Render instance!) resumes cleanly without amnesia.
 - **Interrupt Payload:** Twilio emits `{ type: "interrupt", utteranceUntilInterrupt, durationUntilInterruptMs }`. Record `wasInterrupted: true` on the interrupted agent turn and immediately advance the generation epoch.
+
+### 6.2.1 Separate Call Lifecycle (`calls.status`) vs Order Lifecycle (`orders.status`)
+*Call states and Order states are strictly separate:* an Order can traverse multiple Call attempts (e.g., `NO_ANSWER` → retry → `COMPLETED`), and out-of-order Twilio `statusCallback` webhooks **must never** regress a terminal Call state or mutate Order state directly.
+
+| `calls.status` | Meaning | Allowed Next States | Invalid / Blocked Regressions |
+| :--- | :--- | :--- | :--- |
+| `DIALING` | Pre-dial DB intent persisted *before* calling Twilio `POST /Calls` | `INITIATED`, `RINGING`, `IN_PROGRESS`, `FAILED`, `UNCERTAIN_DIAL` | Cannot revert from any later state |
+| `INITIATED` | Twilio accepted call (`CallSid` stored or matched via signed `statusCallback`) | `RINGING`, `IN_PROGRESS`, `NO_ANSWER`, `BUSY`, `FAILED`, `CANCELLED`, `COMPLETED` | Cannot revert to `DIALING` |
+| `RINGING` | Destination phone ringing | `IN_PROGRESS`, `NO_ANSWER`, `BUSY`, `FAILED`, `CANCELLED`, `COMPLETED` | Cannot revert to `DIALING`/`INITIATED` |
+| `IN_PROGRESS` | Answered; ConversationRelay WS active | `COMPLETED`, `FAILED`, `CANCELLED` | Cannot revert to `RINGING`/`INITIATED` |
+| `UNCERTAIN_DIAL` | Worker crashed/timed out after `DIALING` without proven `CallSid` attribution | `INITIATED` / `RINGING` / `IN_PROGRESS` / `COMPLETED` *(only via authenticated `statusCallback` carrying our `callId`)*, or manual resolution (`NEEDS_REVIEW` on Order) | **Never auto-redialed!** |
+| `COMPLETED` / `NO_ANSWER` / `BUSY` / `FAILED` / `CANCELLED` | Terminal states | *(None — immutable terminal outcome)* | Late `initiated`/`ringing`/`in-progress` callbacks ignored idempotently (`200 OK`) |
+
+---
 
 ### 6.3 Gemini Generation Concurrency, Cancellation & Safe Tool Execution
 
@@ -245,18 +260,22 @@ flowchart TB
 | :--- | :--- |
 | **`turnSeq` (Monotonic per Call)** | Incremented on every accepted caller `prompt` or `interrupt`. Stored on `CallSession` in DB & memory. |
 | **`generationId` (UUID per LLM Call)** | Bound to every Gemini stream call and every emitted `ActionProposal`. Only `activeGenerationId` is valid. |
-| **`AbortController` (`abortSignal`)** | Passed into `@google/genai` `ai.models.generateContentStream({ model, contents, config: { abortSignal, tools } })`. Immediately aborted on `interrupt`, newer `prompt`, WS close, or turn timeout (`e.g., 4s` first-token / `10s` total). |
+| **`AbortController` (`abortSignal`)** | Pass `config.abortSignal` into `@google/genai` `ai.models.generateContentStream` **when supported by the pinned SDK minor version** (tracked in `googleapis/js-genai`; verify at install/unit-test time). Because HTTP stream cancellation is cooperative/best-effort, **never rely on `abortSignal` alone** — generation-epoch gating is mandatory! |
 | **Stale Generation Rejection** | Before **sending any token** to Twilio **AND** before **executing any tool call**, verify: `(wsOpen && !terminated && gen.generationId === session.activeGenerationId && gen.turnSeq === session.turnSeq)`. Otherwise discard token and log tool proposal as `STALE_ABORTED` in `action_audit` (no mutation!). |
 | **Tool-Call Cancellation** | If Gemini emits a `functionCall` chunk concurrently with or just after `interrupt` arrives, the epoch check inside the Policy & Action Executor deterministically rejects execution even if the HTTP stream could not be severed mid-flight. |
 | **Delayed Tool Call After Disconnect** | Re-check `call.terminatedAt == null` inside the **MongoDB ACID transaction** right before mutating `Order` (with a small explicit grace rule *only* if executing a server-confirmed terminal action initiated before hangup — default: **deny**). |
 | **Interruption During Confirmation** | Pending high-impact confirmation state (`pendingActionConfirmation: { actionType, payloadHash, promptTurnSeq }`) is **cleared immediately** if the caller interrupts or asks an unrelated question before affirming. Requires a fresh unambiguous confirmation turn. |
-| **Duplicate Tool Proposals** | Compute deterministic `proposalKey = sha256(callId + ":" + turnSeq + ":" + actionType + ":" + canonicalPayload)`. Unique index on `action_proposals.proposalKey` prevents executing the same tool proposal twice. |
+| **Duplicate Tool Proposals** | Compute deterministic `proposalKey = sha256(tenantId + ":" + callId + ":" + turnSeq + ":" + actionType + ":" + canonicalPayload)`. Unique index on `action_proposals.proposalKey` prevents executing the same tool proposal twice (and returns existing outcome on duplicate key `11000`). |
 | **Timeouts, `429` & Fallback** | On Gemini timeout/`429`/`5xx`: abort stream, retry **at most once** if within latency budget (`< 1.5s`), otherwise speak canned polite fallback (*"Sorry, I'm having trouble confirming that right now. I'll have our team follow up shortly."*), transition order → `NEEDS_REVIEW`, and end cleanly. |
 
 ### 6.4 Verified Gemini SDK & Model Strategy (`VERIFIED` Dec 2026)
-- **SDK:** Official unified TypeScript SDK **`@google/genai`** (`generateContentStream`, `config.tools.functionDeclarations`, `config.abortSignal`).
-- **Model Selection:** Configure via required Zod-validated env var **`GEMINI_MODEL`** (never hardcoded!).
-  - *Official docs status (Dec 2026):* `gemini-2.0-flash` shut down mid-2026; `gemini-2.5-flash-lite` is deprecated/sunsetting. Current documented stable Flash candidates include **`gemini-3.8-flash`**, **`gemini-3.6-flash`**, and lightweight **`gemini-3.1-flash-lite` / `gemini-3.5-flash-lite`**. Verify exact active model ID, latency, and quota inside your Google AI Studio project before locking `.env`.
+- **SDK:** Official unified TypeScript SDK **`@google/genai`** (`ai.models.generateContentStream`, `config.tools.functionDeclarations`).
+  - *Cancellation caveat:* `config.abortSignal` support depends on the exact installed `@google/genai` minor version (`googleapis/js-genai`); verify with a unit test during scaffold and treat server-side epoch gating (`generationId`/`turnSeq`) as the authoritative safeguard.
+- **Model Selection & Distinct Availability Categories:** Configure via required Zod-validated env var **`GEMINI_MODEL`** (never hardcoded!). Keep four categories strictly separate:
+  1. **Gemini Developer API documented models:** `gemini-2.0-flash` shut down mid-2026; `gemini-2.5-flash-lite` is deprecated/sunsetting. Newer Flash model names appearing in official docs/search summaries (e.g., `gemini-3.x` Flash / Flash-Lite variants) must be confirmed against the live [Gemini API Models](https://ai.google.dev/gemini-api/docs/models) list when creating `.env`.
+  2. **Antigravity coding-agent models:** Completely separate from Gemini Developer API keys and must never be referenced as runtime `GEMINI_MODEL` values.
+  3. **Account-specific model access:** `UNKNOWN` until tested with the owner's actual API key (region/tier/RPM/TPM vary per project).
+  4. **Preview / restricted-tier models:** Avoid for live hackathon demo unless stability, latency, and quota are verified beforehand.
 
 ```mermaid
 sequenceDiagram
@@ -286,19 +305,23 @@ sequenceDiagram
 - Keep every transaction **short (`< 200ms`, 3–4 document writes max)** so it never hits the 60s timeout or starves M0 throughput.
 - External network calls (QStash publish, Twilio API, outbound webhook) **NEVER run inside a MongoDB transaction**. They are written atomically to **`outbox_events`** inside the transaction and delivered afterward by the recoverable **Outbox Relay**.
 
-### 7.2 9-Step Reliable Execution Lifecycle & Failure Handling
+### 7.2 Outcome-by-Outcome Transaction, Audit & Failure Matrix
 
-| Step | Action | On Failure |
-| :-: | :--- | :--- |
-| 1 | Receive AI `functionCall` proposal + `generationId` + `turnSeq`. | Reject malformed frame; log warning; no DB change. |
-| 2 | Validate proposal payload with strict **Zod schema** (allowlisted tool names & fields only). | Persist `action_proposals` (`DENY`, `SCHEMA_INVALID`) + `action_audit` (`BLOCKED`); return safe refusal. |
-| 3 | Bind trusted `tenantId`, `orderId`, `callId`, `sessionId` **server-side** (never from AI args). | Fail closed if session missing/terminated (`STALE_ABORTED`). |
-| 4 | Evaluate **epoch freshness** (`generationId`/`turnSeq` active & call not terminated) + **merchant policy** (`allowedActions`, `modifiableFields`). | Record `STALE_ABORTED` or `BLOCKED_BY_POLICY` in `action_audit`; Order untouched. |
-| 5 | **Start MongoDB ACID Tx:** Read live `Order` scoped by `{ _id: orderId, tenantId }`; verify allowed source `status` & `version`. | Conflict/invalid state → abort tx; record `INVALID_STATE` or retry once on transient `WriteConflict`. |
-| 6 | Check **customer confirmation requirement** (e.g., `CANCEL_ORDER` requires `pendingActionConfirmation` match from prior turn). | Abort mutation; record `REQUIRES_CONFIRMATION`; instruct Gemini to read back & ask customer clearly. |
-| 7 | Execute permitted **Order mutation** (`$inc: { version: 1 }`) inside same tx. | Any DB error aborts entire tx — **zero partial state**. |
-| 8 | Insert **`action_proposals`** outcome + **`action_audit`** record (`EXECUTED`) inside same tx. | If audit write fails, **entire tx aborts** — impossible for Order mutation to commit without Audit! |
-| 9 | Insert **`outbox_events`** record (`status: PENDING`) inside same tx → Commit → Outbox Relay publishes to QStash/webhook & marks `PUBLISHED`. | If process crashes after commit before QStash publish, Outbox Relay picks up `PENDING` rows on restart; if QStash delivers twice, `job_executions` deduplicates! |
+> **Critical MongoDB Rule:** An **aborted transaction rolls back ALL writes performed inside it**. Therefore, whenever an action is rejected (`INVALID_STATE`, `REQUIRES_CONFIRMATION`, `BLOCKED_BY_POLICY`, `STALE_ABORTED`), **no mutation transaction is left open** — either abort the mutation tx **first** and persist the denial in a **separate committed write/tx**, or perform validation before starting the mutation tx.
+
+| Outcome | Order Changed? | Transactional Scope | Records Persisted | Audit Entry Required? | Duplicate Prevention |
+| :--- | :---: | :--- | :--- | :---: | :--- |
+| **1. Executed (`ALLOW`)** | **Yes** (`$inc: { version: 1 }`) | **Single MongoDB ACID Tx** (`< 200ms`) | `orders` + `action_proposals` (`EXECUTED`) + `action_audit` (`EXECUTED`) + `outbox_events` (`PENDING`) | **Yes** (atomic w/ Order!) | Unique `proposalKey` + `order.version` check |
+| **2. Invalid Schema (`SCHEMA_INVALID`)** | **No** | Separate committed small ACID Tx (no `orders` write) | `action_proposals` (`DENY`) + `action_audit` (`BLOCKED`) | **Yes** | Unique `proposalKey` (returns existing on `11000`) |
+| **3. Policy Denial (`BLOCKED_BY_POLICY`)** | **No** | Separate committed small ACID Tx (no `orders` write) | `action_proposals` (`DENY`) + `action_audit` (`BLOCKED`) + optional `outbox_events` merchant alert | **Yes** | Unique `proposalKey` |
+| **4. Stale AI Proposal (`STALE_ABORTED`)** | **No** | Separate committed small ACID Tx (no `orders` write) | `action_proposals` (`STALE_ABORTED`) + `action_audit` (`STALE_ABORTED`) | **Yes** | Unique `proposalKey` |
+| **5. Missing Confirmation (`REQUIRES_CONFIRMATION`)** | **No** | Separate committed small ACID Tx (no `orders` write) | `action_proposals` (`REQUIRES_CONFIRMATION`) + `action_audit` (`REQUIRES_CONFIRMATION`) | **Yes** | Unique `proposalKey` |
+| **6. Invalid Order State / Version (`INVALID_STATE`)** | **No** | **1) Abort mutation tx.** **2) Commit separate denial tx** (no `orders` write) | `action_proposals` (`DENY`, `INVALID_STATE`) + `action_audit` (`BLOCKED`) | **Yes** (committed *after* abort!) | Unique `proposalKey` |
+| **7. Transaction Failure (`TX_FAILED`, DB reachable)** | **No** (rolled back) | Mutation tx **aborted** | Zero partial Order write; separate best-effort `action_audit` (`TX_FAILED`) + structured `pino` error log | **Best-effort** (only if DB accepts write) | Safe to retry; no partial commit |
+| **8. Database Unavailable (`DB_UNAVAILABLE`)** | **No** (cannot write) | **No commit possible** | **Operational log only** (`pino` stdout/Render logs + error counter/alert); **NO committed business audit record exists** until recovery! | **NOT guaranteed during outage** *(operational log ≠ committed business audit)* | Call fails safely to fallback speech; Order stays unchanged (needs manual/alert reconciliation on DB return) |
+| **9. Retryable `WriteConflict` (`TransientTransactionError`)** | Only on winning attempt | Retry entire bounded tx (max 3 attempts w/ jitter) | If retry succeeds → Outcome 1. If exhausted → abort tx, then separate denial tx (`TX_CONFLICT_EXHAUSTED`) | **Yes** (on commit or exhaustion, if DB reachable) | Unique `proposalKey` + `order.version` |
+
+> **Audit Guarantee Honesty:** VoxCommerce guarantees *every committed Order mutation has a committed `action_audit` record* (atomically in the same ACID tx). It does **NOT** claim every rejected/failed proposal is durably recorded in `action_audit` when MongoDB itself is unreachable — during DB outages, only external operational logs (`pino` / Render log stream) capture the failure, and an alert triggers operational review.
 
 ### 7.3 Audit Terminology Precision (Do NOT Overclaim "Immutability")
 
@@ -335,15 +358,15 @@ sequenceDiagram
 | `tenant_memberships` | Server-verified invite / signup | Always filter `{ userId, status: 'ACTIVE' }` or `{ tenantId }` | `{ userId: 1, tenantId: 1 }` unique |
 | `api_keys` | Authenticated merchant admin | Lookup by SHA-256 `keyHash` → derives `tenantId` for API ingestion | `{ keyHash: 1 }` unique; `{ tenantId: 1, isActive: 1 }` |
 | `customers` | From authenticated order source / `tenantContext` | Mandatory `{ tenantId }` on every query | `{ tenantId: 1, phoneE164: 1 }` unique |
-| `orders` | From `api_keys`, Shopify shop mapping, or `tenantContext` | Mandatory `{ tenantId }`; cross-tenant returns `404` | `{ tenantId: 1, source: 1, externalOrderId: 1 }` unique; `{ tenantId: 1, status: 1, createdAt: -1 }` |
-| `calls` | From parent `order.tenantId` / job lookup | Mandatory `{ tenantId }`; `twilioCallSid` unique globally for Twilio callback routing → loads `tenantId` from DB | `{ twilioCallSid: 1 }` unique sparse; `{ tenantId: 1, orderId: 1, attemptNumber: 1 }` unique |
-| `conversations` | From verified `sessionToken` / `call.tenantId` | Mandatory `{ tenantId }` | `{ callId: 1 }` unique; `{ tenantId: 1, createdAt: -1 }`; TTL `expiresAt` |
-| `transcript_turns` | From verified `sessionToken` / `call.tenantId` | Mandatory `{ tenantId }` | `{ conversationId: 1, sequence: 1 }` unique; TTL `expiresAt` |
-| `action_proposals` | From trusted server WS session | Mandatory `{ tenantId }` | `{ proposalKey: 1 }` unique; `{ tenantId: 1, orderId: 1, createdAt: -1 }` |
+| `orders` | From `api_keys`, Shopify shop mapping, or `tenantContext` | Mandatory `{ tenantId }`; cross-tenant returns `404`. **PII fields stored on `orders`:** optional `deliveryNotes`, optional `landmark`, and optional minimal `shippingAddressSnapshot` (`line1`, `city`, `postalCode`, `country` — omitted if not needed, scrubbed on erasure!). | `{ tenantId: 1, source: 1, externalOrderId: 1 }` unique; `{ tenantId: 1, status: 1, createdAt: -1 }` |
+| `calls` | From parent `order.tenantId` / job lookup | Mandatory `{ tenantId }`; `twilioCallSid` unique globally for Twilio callback routing → loads `tenantId` from DB. Uses **Call lifecycle** (`DIALING`→`INITIATED`→`RINGING`→`IN_PROGRESS`→terminal / `UNCERTAIN_DIAL`; see §6.2.1). | `{ twilioCallSid: 1 }` unique sparse; `{ tenantId: 1, orderId: 1, attemptNumber: 1 }` unique |
+| `conversations` | From verified `sessionToken` / `call.tenantId` | Mandatory `{ tenantId }` | `{ callId: 1 }` unique; `{ tenantId: 1, createdAt: -1 }`; TTL `expiresAt` (**30d from call end**, configurable 7–90d) |
+| `transcript_turns` | From verified `sessionToken` / `call.tenantId` | Mandatory `{ tenantId }` | `{ conversationId: 1, sequence: 1 }` unique; TTL `expiresAt` (**30d from call end**, configurable 7–90d) |
+| `action_proposals` | From trusted server WS session | Mandatory `{ tenantId }` | `{ proposalKey: 1 }` unique (`sha256(tenantId:callId:turnSeq:actionType:canonicalPayload)`); `{ tenantId: 1, orderId: 1, createdAt: -1 }` |
 | `action_audit` | From trusted server executor / `tenantContext` | Append-only insert + `{ tenantId }` read | `{ tenantId: 1, orderId: 1, createdAt: -1 }`; `{ tenantId: 1, result: 1, createdAt: -1 }` |
-| `notifications` | From `outbox_events.tenantId` | Mandatory `{ tenantId }` | `{ tenantId: 1, status: 1, createdAt: -1 }` |
-| `outbox_events` | Written inside domain ACID tx | Relay claims atomically (`status: PENDING` → `PUBLISHING`) | `{ status: 1, nextAttemptAt: 1 }`; `{ eventKey: 1 }` unique |
-| `job_executions` | From verified QStash payload + DB entity lookup | Unique execution lock per `idempotencyKey` | `{ idempotencyKey: 1 }` unique; TTL `expiresAt` |
+| `notifications` | From `outbox_events.tenantId` | Mandatory `{ tenantId }` | `{ tenantId: 1, status: 1, createdAt: -1 }`; TTL `expiresAt` (**30–90d from creation**) |
+| `outbox_events` | Written inside domain ACID tx (**required `tenantId`**) | Relay claims atomically (`status: PENDING` → `PUBLISHING`, `leaseOwner`, `leaseExpiresAt`, `fencingToken`). **TTL only after `PUBLISHED`** (never expire `PENDING`/`FAILED`!). | `{ status: 1, nextAttemptAt: 1 }`; `{ eventKey: 1 }` unique; `{ tenantId: 1, status: 1 }`; partial TTL `expiresAt` (**7–14d post-`PUBLISHED`**) |
+| `job_executions` | From verified QStash payload + DB entity lookup (**required `tenantId`**) | Lease + fencing token lock per `idempotencyKey`; **TTL `14–30 days from creation`** (strictly exceeds QStash Free 7d delay + 3d DLQ = 10d!). | `{ idempotencyKey: 1 }` unique; `{ tenantId: 1, status: 1 }`; TTL `expiresAt` |
 
 ### 8.3 Context Propagation in Async Jobs & Webhooks
 - **Background jobs (QStash):** Payload carries `{ tenantId, entityId, jobType, idempotencyKey }`. Handler **always verifies** that the loaded DB record's `tenantId === payload.tenantId` (never blindly trusting job payload alone!).
@@ -380,13 +403,38 @@ Before release/judging, automated integration tests must verify Tenant A **recei
 | **Quota & Retry Billing** | Free tier: **`1,000 messages/day`** (soft limit; sustained overage → `429`). **Every delivery attempt (including retries) counts as 1 billed message.** | Hackathon math: 100 demo orders × ~4 jobs (`place-call`, `summary`, `notify`, `webhook`) × ~1.25 avg attempts = **~500 msgs/day** — safely within Free tier! |
 | **Signature Verification** | `Upstash-Signature` JWT verified via `@upstash/qstash` `Receiver` against **raw request body string** with `QSTASH_CURRENT_SIGNING_KEY` & `QSTASH_NEXT_SIGNING_KEY`. | Mount `express.raw()` / capture `req.rawBody` on `/internal/jobs/*`; fail closed if invalid. |
 
-### 9.2 Database-Backed Execution Idempotency (`job_executions`)
-Every `/internal/jobs/*` handler runs:
+### 9.2 Database-Backed Execution Leases, Fencing & Honest External Side-Effect Semantics
+
+> **Honest External Guarantee (`VERIFIED` Twilio Limitation):** Twilio's `POST /Calls` (`client.calls.create()`) **does NOT support an `Idempotency-Key` header or parameter** (only Voice subresources `/Payments.json` and `/UserDefinedMessages` do — [Twilio Voice API Docs](https://www.twilio.com/docs/voice/api)). Therefore, outbound dialing is **at-least-once with best-effort reconciliation**, **never** "exactly-once."
+
+**Lease + Fencing Execution Protocol (`job_executions`):**
 1. Verify `Upstash-Signature` against `req.rawBody` (`401` if invalid).
-2. Insert `{ idempotencyKey, tenantId, jobType, status: 'PROCESSING', lockedAt }` into **`job_executions`** (unique index on `idempotencyKey`).
-3. If duplicate-key error (`11000`): inspect existing row — if `COMPLETED`, return `200 OK` immediately (no re-execution!); if `PROCESSING` and not stale, return `200 OK` (or `409` if retry needed).
-4. Execute business logic (with entity ownership check `entity.tenantId === payload.tenantId` + atomic state transition).
-5. Mark `job_executions.status = 'COMPLETED'`; return `200 OK`.
+2. Atomically claim `{ idempotencyKey, tenantId, jobType }` with `status: 'PROCESSING'`, `leaseOwner: workerId`, `leaseExpiresAt: now + 60s`, and `$inc: { fencingToken: 1 }`.
+   - If already `COMPLETED` → return `200 OK` immediately (no re-execution).
+   - If `PROCESSING` and `leaseExpiresAt > now` → return `200 OK` (active owner still running; avoids thundering herd).
+   - If `PROCESSING` and `leaseExpiresAt <= now` → reclaim lease atomically (incrementing `fencingToken`) and **run reconciliation first**!
+3. Load target entity and assert `entity.tenantId === payload.tenantId` (fail closed on mismatch!).
+4. Every completion/state write checks `fencingToken === claimedToken` so a slow zombie worker cannot overwrite a newer attempt.
+5. **Pre-dial crash reconciliation & attribution limits (Twilio `calls.create`):**
+   - Before calling `calls.create`, persist `calls.status = 'DIALING'` + `dialStartedAt`, and include a unique signed correlation token in `statusCallback` query params (`?callId=<id>&sig=<hmac>`).
+   - **Authoritative attribution:** Only an **authenticated `statusCallback`** carrying our matching `callId` + `sig` proves a `CallSid` belongs to this pending call attempt (even if the worker crashed before saving `CallSid`!).
+   - **Diagnostic-only `client.calls.list()` (`GET /Calls.json`):** Twilio's list API filters only by `To`, `From`, `Status`, and `StartTime*` — it supports **no custom correlation ID filter** ([Call Resource Docs](https://www.twilio.com/docs/voice/api/call-resource)). Therefore, **even a single (`1`) matching call from `calls.list()` does NOT prove unambiguous attribution** (concurrent calls to the same `To` from the same `From`, or API list lag, can mislead!).
+   - **Safe resolution rule:** On stale `DIALING` lease expiry, query `calls.list()` **solely to attach diagnostic candidates** (`0`, `1`, or `> 1`). Unless an authenticated `statusCallback` already correlated `CallSid`, set `calls.status = 'UNCERTAIN_DIAL'` and `orders.status = 'NEEDS_REVIEW'` — **never auto-bind from `calls.list()` alone and never blindly re-dial!**
+
+### 9.3 Authoritative Recovery Scenario Matrix (9 Scenarios)
+*(Single canonical matrix referenced across all ADRs and reviews.)*
+
+| # | Failure Scenario | Mitigation |
+| :-: | :--- | :--- |
+| 1 | Job delivered twice by QStash | Second delivery hits `COMPLETED` or unexpired `PROCESSING` lease in `job_executions` → returns `200 OK` (no duplicate internal mutation). |
+| 2 | Worker crashes **before** starting execution | QStash retries on timeout/non-`2xx`; no DB claim exists yet (or lease expires) → clean execution. |
+| 3 | Worker crashes **mid-execution** (internal DB / non-dial job) | Lease expires → next retry reclaims with incremented `fencingToken` and finishes idempotently. |
+| 4 | Worker crashes **after** Twilio `calls.create` succeeds, **before** saving `CallSid` | Next retry sees stale `DIALING`. If authenticated `statusCallback` (`callId`+`sig`) already arrived → recover `CallSid`. Otherwise `calls.list()` attaches diagnostic candidates (`0`/`1`/`>1`) and transitions Call → **`UNCERTAIN_DIAL`**, Order → **`NEEDS_REVIEW`** (no blind auto-bind, no blind double-dial!). |
+| 5 | QStash retries after HTTP timeout (in-flight request) | Same as #1/#3/#4; fencing token blocks stale worker from overwriting DB state, **though it cannot cancel an HTTP `POST /Calls` already sent over the wire**. |
+| 6 | Outbox publish succeeds, `PUBLISHED` status not saved | Outbox Relay re-publishes with same `eventKey` (`Upstash-Deduplication-Id` suppresses within 10 min; `job_executions` deduplicates internal execution afterward). |
+| 7 | Two workers race on same job/outbox event | Unique index (`idempotencyKey` / `eventKey`) + atomic `findOneAndUpdate` ensures only one wins the lease. |
+| 8 | Stale `PROCESSING` execution found | Reclaim only when `leaseExpiresAt <= now`; increment `fencingToken`; reconcile via #4 before any external retry. |
+| 9 | Job retried after `job_executions` TTL expires | `job_executions` TTL is **`14–30 days` from creation** (exceeds QStash Free `7d` delay + `3d` DLQ = `10d`), plus terminal `Order`/`Call` state guards prevent re-dialing already-resolved orders! |
 
 > **Adapter Preserved:** All scheduling calls go through `JobSchedulerAdapter` (`schedule`, `cancel`), allowing seamless swap to BullMQ + dedicated Redis if future SaaS volume exceeds QStash cost efficiency.
 
@@ -395,6 +443,23 @@ Every `/internal/jobs/*` handler runs:
 ## 10. Privacy, AI Data Handling & Security Controls
 
 > **Compliance Disclaimer:** The controls below are engineering privacy safeguards for the MVP. They **do not** constitute legal certification or formal compliance with TRAI, DPDP, TCPA, GDPR, or SOC 2.
+
+### 10.1 Complete Customer-Data Inventory & Privacy Erasure Behavior
+
+| Data Store / Surface | Potential PII Fields | On Customer Erasure (`DELETE /customers/:id/privacy-erase`) | Retention / TTL |
+| :--- | :--- | :--- | :--- |
+| **`customers`** | `name`, `phoneE164`, `address` | **SCRUB & TOMBSTONE:** replace PII with `"[ERASED]"`, set `optedOut: true`, `erased: true`, `erasedAt`. | Until erased |
+| **`orders`** | `deliveryNotes?`, `landmark?`, `shippingAddressSnapshot?` (optional fields defined in §8.2) | **SCRUB** free-text PII fields (`deliveryNotes`, `landmark`, `shippingAddressSnapshot`); **retain** anonymized order total, currency, `paymentMethod`, `status` for merchant accounting. | Configurable (default 365d non-PII) |
+| **`calls`** | `phoneNumber` (if duplicated), Twilio metadata | **SCRUB** phone/metadata; **retain** anonymized `callSid` hash, duration, `status`, `failureClass`. | Configurable |
+| **`conversations`** | **`summary`** (may mention names/addresses/items!) | **DELETE / SCRUB `summary`** on erasure; otherwise auto-deleted by TTL. | **30-day TTL from call end** (`expiresAt`, configurable 7–90d) |
+| **`transcript_turns`** | `text` (full spoken customer utterances!) | **DELETE** all documents for customer's conversations immediately. | **30-day TTL from call end** (`expiresAt`, configurable 7–90d) |
+| **`action_proposals`** | `proposedPayload` (`customerQuote`, `note`, `landmark`, `address`) | **SCRUB** `proposedPayload` text values → `"[ERASED]"`; **retain** `proposalType`, `policyDecision`, `reasonCode`. | Configurable (matches audit) |
+| **`action_audit`** | `beforeSnapshot`, `afterSnapshot` | **SCRUB** PII keys inside snapshots (or store **hashed/field-diff-only** snapshots by default so audit stays intact without raw PII!). | Merchant audit retention |
+| **`notifications`** | `recipientMasked`, rendered message preview | **SCRUB** message preview & masked recipient; retain delivery status/timestamp. | **30–90d TTL from creation** (`expiresAt`) |
+| **`outbox_events`** | **IDs-only rule:** MUST NOT store names, phones, quotes, or addresses! | Already PII-free (`tenantId`, `entityId`, `eventType`, `eventKey`). | **7–14d TTL *after `PUBLISHED`*** (never expire `PENDING`/`FAILED`!) |
+| **`job_executions`** | **IDs-only rule:** MUST NOT store PII! | Already PII-free (`idempotencyKey`, `tenantId`, `jobType`, `status`). | **14–30d TTL from creation** (> QStash Free 7d delay + 3d DLQ) |
+| **Application Logs (`pino`)** | Risk of accidental phone/header/prompt leakage | Redact at logger level (`authorization`, `cookie`, `phone`, `address`, `sessionToken`, `apiKey`, raw bodies/prompts). | Hosting log retention (typically 7–30d) |
+| **External Processors** | Twilio call logs/metadata, Gemini Free/Paid prompts, QStash DLQ payloads | MVP **records NO audio** (`record: false`), sends **NO real PII on Gemini Free tier**, puts **NO PII in QStash**. Full third-party DSAR deletion = **Future**. | Provider-controlled |
 
 | Area | MVP Control | Future Compliance Work |
 | :--- | :--- | :--- |
@@ -420,13 +485,18 @@ Every `/internal/jobs/*` handler runs:
 - **Upstash QStash:** HTTP scheduling, delays, retries & DLQ (no extra paid Render worker needed for MVP).
 
 ### 11.2 WebSocket Resilience, Heartbeat & Graceful Shutdown
-- **Ping/Pong Heartbeat:** Server sends WS `ping` every `25s`; terminates connection if no `pong` received within `10s`, letting `applicationReconnect="true"` cleanly re-establish if the call is still active.
-- **`SIGTERM` Handling (Render Verified):** Render sends **`SIGTERM`** with a **30-second default shutdown window** (extendable up to **300 seconds** in service settings). On `SIGTERM`:
-  1. Mark `/ready` → `503` (stop accepting new traffic / jobs).
-  2. Reject new initial WS connections with `1012 Service Restart`.
-  3. Stop Outbox Relay timer cleanly.
-  4. Persist active call states (`turnSeq`, `pendingConfirmation`, pending `transcript_turns`) to MongoDB and close sockets with code `1012` — triggering Twilio `applicationReconnect="true"` to move the live call onto the replacement instance!
-  5. Exit `0` cleanly once active flushes finish (well inside the 30s default / configured grace window).
+- **Ping/Pong Heartbeat:** Server sends WS `ping` every `25s`; terminates unresponsive sockets after `10s` (faster than Twilio's verified **45s** ping timeout), letting `applicationReconnect="true"` re-establish cleanly if the call is still active.
+- **Verified Render Zero-Downtime Deploy Sequence ([Render Deploys](https://render.com/docs/deploys)):**
+  1. Render builds and boots the **new instance**, running `/ready` health check before routing traffic.
+  2. Once healthy, Render **switches incoming traffic** to the new instance.
+  3. Render waits **60 seconds**, then sends **`SIGTERM`** to the **old instance** with a **30-second default drain window** (extendable up to **300 seconds**), followed by `SIGKILL`.
+- **Our `SIGTERM` Handler (Old Instance):**
+  1. Flip `/ready` → `503` and stop Outbox Relay timer.
+  2. Abort pending LLM turns (do NOT execute stale proposals).
+  3. Flush active call states (`turnSeq`, `pendingConfirmation`, pending `transcript_turns`) to MongoDB (`< 2s`).
+  4. Close active sockets with code **`1012 Service Restart`** (officially triggers `applicationReconnect="true"` — *never* `1000` during deploy!). Twilio immediately reconnects onto the **already-healthy new instance**.
+  5. Exit `0` well inside the 30s default grace window.
+  - *Honest limitation:* If the new instance is unhealthy during Twilio's reconnect window (3 attempts, waiting `500ms` then `1s` = `1.5s–2.5s` backoff + up to `3s` upgrade timeout per attempt → **`~10.5s–11.5s` worst-case total**; *exact pre-attempt-1 delay unverified*), or a call hits its 5-reconnect cap, Twilio ends the call gracefully.
 - **Health vs Readiness:**
   - `GET /health` (liveness): returns `200` if Node event loop is responsive.
   - `GET /ready` (readiness): returns `200` only when MongoDB is connected, required env vars validated, and not shutting down (`draining === false`).

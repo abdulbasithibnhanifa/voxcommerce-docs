@@ -1,7 +1,7 @@
 # ADR-001: Twilio ConversationRelay as Primary Voice Layer
 
 - **Status:** Proposed (Awaiting Product-Owner Approval)
-- **Date:** 2026-12-24 (Revised v1.1)
+- **Date:** 2026-12-24 (Revised v1.2)
 - **Context:** VoxCommerce targets **Track 1: The Voice AI Agent** in the Twilio Voice AI Hackathon (deadline Jan 25, 2027, 5:00 PM PT / Jan 26, 2027, 6:30 AM IST). The system requires natural real-time voice conversations, native interruption handling, resilient reconnection, and strict caller-ID/security controls.
 
 ## Alternatives Considered
@@ -11,7 +11,7 @@
 | **Hackathon Eligibility** | Explicitly supported | Explicitly supported | Explicitly supported |
 | **Wire Format** | Structured JSON (`setup`, `prompt`, `interrupt`, `dtmf`, `text` tokens w/ `last`) | Raw Base64 8kHz μ-law audio | Multi-channel SDK/framework |
 | **STT / TTS Ownership** | Managed natively by Twilio | Self-built/integrated STT, TTS & transcoding | Delegated via SDK |
-| **Interruption / Reconnect** | Native `interrupt` (`utteranceUntilInterrupt`, `durationUntilInterruptMs`) + `applicationReconnect="true"` (500 events / 10s replay buffer) | Manual VAD, buffer clear & reconnect logic | Framework-managed |
+| **Interruption / Reconnect** | Native `interrupt` (`utteranceUntilInterrupt`, `durationUntilInterruptMs`) + `applicationReconnect="true"` (close codes `1001/1006/1011/1012/1013` or 45s ping timeout; 3 attempts waiting `500ms` then `1s` = `1.5s–2.5s` backoff + up to `3s` upgrade timeout/attempt = `~10.5s–11.5s` worst-case; max 5 reconnects/call, 500 events / 10s buffer; `1000` ends call) | Manual VAD, buffer clear & reconnect logic | Framework-managed |
 | **Pricing** | `~$0.07/min` CR + Voice mins + LLM tokens | Voice mins + separate STT + TTS + LLM | Voice mins + provider/LLM |
 | **Complexity** | **Low–Medium** (best fit for timeline) | High | Medium |
 
@@ -30,9 +30,11 @@ Use **Twilio Programmable Voice + ConversationRelay (`<Connect><ConversationRela
 - ConversationRelay docs (`setup`, `prompt`, `interrupt`, `utteranceUntilInterrupt`, `applicationReconnect`, `X-Twilio-Signature`, `last`): https://www.twilio.com/docs/voice/conversationrelay
 - India Voice Guidelines (international non-Indian caller ID required, Voice OTP ban, short-duration call blocks, TRAI UCC): https://www.twilio.com/en-us/guidelines/in/voice
 - Voice Pricing: https://www.twilio.com/en-us/voice/pricing
+- Twilio Voice API (`POST /Calls` lacks `Idempotency-Key`; `GET /Calls.json` has no custom correlation filter — only subresources `/Payments.json` and `/UserDefinedMessages` accept `idempotencyKey`): https://www.twilio.com/docs/voice/api · https://www.twilio.com/docs/voice/api/call-resource
 
 ## Risks & Uncertainties
 - Trial account restrictions (verified IDs only, trial disclaimer) and unconfirmed promotional credit.
+- Outbound call idempotency gap: `POST /Calls` lacks `Idempotency-Key` and `calls.list()` cannot prove unique attribution — use signed `statusCallback` correlation + `UNCERTAIN_DIAL` / `NEEDS_REVIEW` escalation (`ADR-005`).
 - India carrier blocking on high-volume short calls & TRAI commercial consent rules.
 - Exact `X-Twilio-Signature` URL scheme expectation (`wss://` vs `https://`) must be integration-tested with the pinned `twilio` SDK version.
 

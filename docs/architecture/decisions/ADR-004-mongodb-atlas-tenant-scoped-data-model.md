@@ -1,7 +1,7 @@
 # ADR-004: MongoDB Atlas Multi-Tenant Data Model, Transactions & Audit
 
 - **Status:** Proposed (Awaiting Product-Owner Approval)
-- **Date:** 2026-12-24 (Revised v1.1)
+- **Date:** 2026-12-24 (Revised v1.2)
 - **Context:** A MongoDB Atlas cluster (`Cluster0`) is provisioned privately (connectivity & exact tier still unverified). VoxCommerce requires strict multi-tenant data isolation, **atomic consistency between business mutations and audit records**, recoverable downstream event publishing, and privacy retention TTLs.
 
 ## Alternatives Considered
@@ -12,9 +12,18 @@
 ## Decision
 - **Multi-Tenancy:** Single database with mandatory indexed `tenantId: ObjectId` on all tenant-owned collections (`customers`, `orders`, `calls`, `conversations`, `transcript_turns`, `action_proposals`, `action_audit`, `notifications`, `outbox_events`, `job_executions`, `api_keys`). Composite unique indexes (`(tenantId, source, externalOrderId)`, `(tenantId, phoneE164)`).
 - **Identity Model (Option A):** Globally unique `users.email` + `tenant_memberships` unique on `(userId, tenantId)` with per-tenant roles (`OWNER`/`OPERATOR`).
-- **Atomic Action + Audit + Outbox:** Execute `Order` update (`$inc: { version: 1 }`), `action_proposals` status, `action_audit` insert, and `outbox_events` (`PENDING`) insert inside a **single short MongoDB ACID transaction (`< 200ms`)**. External calls (QStash, Twilio, webhooks) never run inside transactions; a recoverable Outbox Relay delivers `PENDING` rows post-commit.
-- **Audit Claim Precision:** MVP `action_audit` is **append-only at the application layer** (insert + find repo methods only). DB-enforced insert-only user roles (`Should Have`), hash-chained tamper-evidence (`Future`), and WORM storage (`Future`) are explicitly distinct tiers.
-- **Retention:** TTL indexes (`expiresAt`) on `conversations`, `transcript_turns`, and `job_executions` (default 30d transcripts).
+- **Atomic Action + Audit + Outbox (and Post-Abort Denial Rule):**
+  - On **executed (`ALLOW`)**: update `Order` (`$inc: { version: 1 }`), `action_proposals`, `action_audit` (`EXECUTED`), and `outbox_events` (`PENDING`) inside a **single short MongoDB ACID transaction (`< 200ms`)**. External calls never run inside transactions.
+  - On **rejected / invalid / stale / unconfirmed**: **remember an aborted transaction rolls back all writes inside it.** Always abort any mutation transaction **first**, then persist denial/stale/confirmation-needed outcomes to `action_proposals` + `action_audit` in a **separate committed write/tx** (with zero `Order` mutation).
+  - Deduplicate proposals via `proposalKey = sha256(tenantId:callId:turnSeq:actionType:canonicalPayload)` unique index.
+- **Required `tenantId` on Infrastructure Tables:** `outbox_events` and `job_executions` carry **required `tenantId`** and contain **IDs only** (zero customer PII).
+- **Audit Claim Precision & Erasure:** MVP `action_audit` is **append-only at the application layer** (insert + find repo methods only). DB-enforced insert-only user roles (`Should Have`), hash-chained tamper-evidence (`Future`), and WORM storage (`Future`) are distinct tiers. Privacy erasure scrubs PII fields inside snapshots/quotes/notes/summaries while preserving anonymized operational metrics.
+- **Retention & TTL Alignment (matches `VOXCOMMERCE_ARCHITECTURE.md` §10.1):**
+  - `conversations` & `transcript_turns`: **30d TTL from call end** (`expiresAt`, configurable 7–90d).
+  - `notifications`: **30–90d TTL from creation** (`expiresAt`).
+  - `outbox_events`: **7–14d TTL *after `PUBLISHED`*** (partial index — never expire `PENDING`/`FAILED`!).
+  - `job_executions`: **14–30d TTL from creation** (exceeds QStash Free 7d delay + 3d DLQ = 10d!).
+- **DB Unavailability Audit Limitation:** Committed Order mutations guarantee atomic `action_audit` writes. If MongoDB itself is unreachable, business audit writes **cannot commit** — only operational logs (`pino` / Render log stream) record the failure; alerting handles reconciliation.
 
 ## Trade-offs
 - **Pros:** Zero orphaned mutations or silent audit gaps; works on Atlas M0 (3-node replica set); native TTL deletion; zero extra DB provisioning.

@@ -12,7 +12,7 @@ Documentation-only repository for **VoxCommerce** — an independent, multi-tena
 ## Documentation Inventory
 
 ### Architecture
-- [`VOXCOMMERCE_ARCHITECTURE.md`](VOXCOMMERCE_ARCHITECTURE.md) — Foundational system architecture (v1.1.0, `Proposed`)
+- [`VOXCOMMERCE_ARCHITECTURE.md`](VOXCOMMERCE_ARCHITECTURE.md) — Foundational system architecture (v1.2.0, `Proposed`)
 
 ### Architecture Decision Records (ADRs)
 - [ADR-001: Twilio ConversationRelay as Primary Voice Layer](docs/architecture/decisions/ADR-001-twilio-conversationrelay.md) (`Proposed`)
