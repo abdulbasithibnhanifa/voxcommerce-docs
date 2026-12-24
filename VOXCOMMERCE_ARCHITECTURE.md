@@ -368,6 +368,32 @@ sequenceDiagram
 | `outbox_events` | Written inside domain ACID tx (**required `tenantId`**) | Relay claims atomically (`status: PENDING` → `PUBLISHING`, `leaseOwner`, `leaseExpiresAt`, `fencingToken`). **TTL only after `PUBLISHED`** (never expire `PENDING`/`FAILED`!). | `{ status: 1, nextAttemptAt: 1 }`; `{ eventKey: 1 }` unique; `{ tenantId: 1, status: 1 }`; partial TTL `expiresAt` (**7–14d post-`PUBLISHED`**) |
 | `job_executions` | From verified QStash payload + DB entity lookup (**required `tenantId`**) | Lease + fencing token lock per `idempotencyKey`; **TTL `14–30 days from creation`** (strictly exceeds QStash Free 7d delay + 3d DLQ = 10d!). | `{ idempotencyKey: 1 }` unique; `{ tenantId: 1, status: 1 }`; TTL `expiresAt` |
 
+### 8.2.1 Customer Partial Unique Index Migration & Rollback (Architecture-Level Requirement)
+*Current state:* No VoxCommerce application code or customer collection exists yet — **no migration has been run**. This controlled sequence applies to any environment that later contains pre-existing `customers` documents missing `erased` or a full unique `{ tenantId: 1, phoneE164: 1 }` index:
+
+1. **Pre-check & discovery:** Inspect `db.customers.getIndexes()` to record the **actual existing index name and key spec** (do not assume a name) and count documents where `{ erased: { $exists: false } }`.
+2. **Backfill missing `erased`:** Update `{ erased: { $exists: false } }` → `$set: { erased: false }` (preserving all other fields). Verify count of missing `erased` documents is `0`. *(Application schema enforces `erased: Boolean` required, default `false` for new active customers and `true` for erased tombstones.)*
+3. **Detect & resolve active duplicates:** Run aggregation on `{ erased: false, phoneE164: { $type: "string" } }` grouped by `{ tenantId, phoneE164 }` with `count > 1`. Resolve duplicates **before** index creation (index build fails cleanly with `E11000` if duplicates remain).
+4. **Drop old full unique index (controlled window):** Drop the discovered legacy full unique `{ tenantId: 1, phoneE164: 1 }` index *only* during a controlled maintenance/deploy window — or create the new partial unique index under a distinct name first, verify it, then drop the old index to avoid an unindexed gap!
+5. **Create partial unique index:**
+   ```javascript
+   db.customers.createIndex(
+     { tenantId: 1, phoneE164: 1 },
+     {
+       unique: true,
+       partialFilterExpression: {
+         erased: false,
+         phoneE164: { $type: "string" }
+       }
+     }
+   )
+   ```
+6. **Verify index & query plan:** Confirm via `db.customers.getIndexes()` that keys, `unique: true`, and `partialFilterExpression` match exactly. Run `.explain("executionStats")` on `{ tenantId, erased: false, phoneE164: { $type: "string", $eq: phone } }` to prove `IXSCAN` uses the partial index (not `COLLSCAN`).
+7. **Failure handling & rollback:**
+   - *Failure at step 2/3:* Abort migration; existing data and old index remain untouched.
+   - *Failure at step 5 (`E11000` or invalid filter):* Keep old index (if still present) or recreate the recorded old index spec **only if no multiple erased tombstones exist yet**; pause privacy erasure until resolved.
+   - *Rollback note:* Do **not** recreate a full unique index once multiple erased customers exist in the same tenant (it will fail with `E11000` on `null`/missing `phoneE164`); roll forward by fixing the partial index instead.
+
 ### 8.3 Context Propagation in Async Jobs & Webhooks
 - **Background jobs (QStash):** Payload carries `{ tenantId, entityId, jobType, idempotencyKey }`. Handler **always verifies** that the loaded DB record's `tenantId === payload.tenantId` (never blindly trusting job payload alone!).
 - **Shopify webhooks:** Derive `tenantId` from verified `X-Shopify-Shop-Domain` mapped to a single active `merchants.shopifyDomain` record (fail closed if unmapped).
